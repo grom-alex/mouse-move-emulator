@@ -12,8 +12,8 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     MOUSEEVENTF_VIRTUALDESK, MOUSEINPUT,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GetCursorPos, GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
-    SM_YVIRTUALSCREEN,
+    GetCursorPos, GetSystemMetrics, SetCursorPos, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
+    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
 };
 
 /// Switch this process to per-monitor DPI awareness so window, monitor and cursor coordinates are
@@ -34,6 +34,22 @@ pub fn cursor_position() -> Option<Point> {
         Some(Point::new(point.x, point.y))
     } else {
         None
+    }
+}
+
+/// Move the cursor directly to a virtual-screen pixel (physical pixels because the process is
+/// per-monitor DPI aware). This is positioning, not a mouse input event: it lets the next
+/// relative `SendInput` series start inside the target window. Returns the Win32 error code on
+/// failure.
+pub fn set_cursor_position(point: Point) -> Result<(), InputError> {
+    // SAFETY: SetCursorPos only changes the cursor position; it needs no pointers or handles.
+    let ok = unsafe { SetCursorPos(point.x, point.y) };
+    if ok != 0 {
+        Ok(())
+    } else {
+        Err(InputError {
+            code: unsafe { GetLastError() } as u32,
+        })
     }
 }
 

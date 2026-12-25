@@ -314,9 +314,8 @@ pub fn choose_parking_point(
 }
 
 /// One-way desired waypoints from the current pointer location to a parking point inside the active
-/// window. The engine follows them with relative `SendInput` and cursor-position feedback, which
-/// also lets it cross monitor boundaries when absolute injection is ignored by the foreground
-/// viewer. The final desired point is exactly `to`.
+/// window. The engine applies them as positioning steps with `SetCursorPos`; the following burst
+/// is the actual relative `SendInput`. The final desired point is exactly `to`.
 #[derive(Debug, Clone)]
 pub struct RelocationPlan {
     pub from: Point,
