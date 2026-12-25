@@ -2,7 +2,7 @@
 
 use crate::activity;
 use crate::config::{Config, LogLevel, MovementMode};
-use crate::geometry::{Point, Rect};
+use crate::geometry::Point;
 use crate::idle;
 use crate::input;
 use crate::logging::Logger;
@@ -14,6 +14,10 @@ const POLL_INTERVAL: Duration = Duration::from_millis(500);
 const GUARD_SLEEP_SLICE: Duration = Duration::from_millis(25);
 const ACTIVITY_SLEEP_SLICE: Duration = Duration::from_millis(25);
 const INPUT_SETTLE_SLICE: Duration = Duration::from_millis(30);
+const HOMING_STEP_DELAY: Duration = Duration::from_millis(8);
+const HOMING_MAX_STEP: i32 = 300;
+const HOMING_TOLERANCE: f64 = 2.0;
+const HOMING_MAX_ATTEMPTS: usize = 80;
 const CURSOR_MOVE_TOLERANCE: f64 = 3.0;
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -174,7 +178,7 @@ pub fn run(
         if let Some(pending) = pending_restore.as_ref() {
             if pending.activity_detected() {
                 let pending = pending_restore.take().expect("checked above");
-                match restore_pointer_to_origin(pending.origin) {
+                match restore_pointer_to_origin(pending.origin, stop) {
                     Ok(true) => logger.info(format!(
                         "Возобновилась активность — курсор возвращён в исходную точку ({}, {}).",
                         pending.origin.x, pending.origin.y
@@ -256,7 +260,7 @@ pub fn run(
                             if opts.once {
                                 if !opts.dry_run && action.final_point.distance(action.origin) > 0.5
                                 {
-                                    match restore_pointer_to_origin(action.origin) {
+                                    match restore_pointer_to_origin(action.origin, stop) {
                                         Ok(true) => logger.info(format!(
                                             "Одиночный запуск: курсор возвращён в исходную точку ({}, {}).",
                                             action.origin.x, action.origin.y
@@ -419,23 +423,87 @@ fn wait_until_frame(
 }
 
 /// Put the pointer back at the saved pre-idle position. Returns false when it is already there.
-fn restore_pointer_to_origin(origin: Point) -> Result<bool, String> {
+/// Uses relative `SendInput` steps with cursor feedback: absolute SendInput events proved to be
+/// ignored in a fullscreen Termidesk viewer, while relative movement is the working path.
+fn restore_pointer_to_origin(origin: Point, stop: &dyn Fn() -> bool) -> Result<bool, String> {
     let current = input::cursor_position()
         .ok_or_else(|| "GetCursorPos не вернул позицию курсора".to_string())?;
-    if current == origin {
+    if current.distance(origin) <= HOMING_TOLERANCE {
         return Ok(false);
     }
-    let screen = input::virtual_screen_rect().ok_or_else(|| {
-        "GetSystemMetrics не вернул размеры виртуального рабочего стола".to_string()
-    })?;
-    if !screen.contains(origin) {
-        return Err(format!(
-            "исходная точка ({}, {}) вне виртуального рабочего стола",
-            origin.x, origin.y
-        ));
-    }
-    input::send_absolute(origin, &screen).map_err(|error| error.to_string())?;
+    move_relative_home(origin, stop, || Ok(()))?;
     Ok(true)
+}
+
+/// One proportional step toward `target` with a per-axis cap. The sign is always toward the
+/// target; the adaptive gain in `move_relative_home` compensates for pointer acceleration.
+fn homing_step(current: Point, target: Point, gain: f64) -> (i32, i32) {
+    let dx = (((target.x - current.x) as f64) * gain).round() as i32;
+    let dy = (((target.y - current.y) as f64) * gain).round() as i32;
+    (
+        dx.clamp(-HOMING_MAX_STEP, HOMING_MAX_STEP),
+        dy.clamp(-HOMING_MAX_STEP, HOMING_MAX_STEP),
+    )
+}
+
+/// Move the cursor to `target` using only relative mouse events, reading the actual cursor
+/// position after each step. Absolute SendInput was observed not to move the cursor when a
+/// fullscreen Termidesk viewer was active, whereas relative events are delivered to the viewer.
+/// The step gain adapts to the measured response (pointer acceleration). `guard` is called before
+/// every step and may abort the movement (used while a Termidesk target must remain active).
+fn move_relative_home<F>(target: Point, stop: &dyn Fn() -> bool, mut guard: F) -> Result<(), String>
+where
+    F: FnMut() -> Result<(), &'static str>,
+{
+    let mut current = input::cursor_position()
+        .ok_or_else(|| "GetCursorPos не вернул позицию курсора".to_string())?;
+    if current.distance(target) <= HOMING_TOLERANCE {
+        return Ok(());
+    }
+    let mut gain = 0.5_f64;
+    let mut stalled = 0u32;
+    for _ in 0..HOMING_MAX_ATTEMPTS {
+        if stop() {
+            return Err("получена команда остановки".to_string());
+        }
+        guard().map_err(|reason| format!("движение прервано: {reason}"))?;
+        if current.distance(target) <= HOMING_TOLERANCE {
+            return Ok(());
+        }
+        let (dx, dy) = homing_step(current, target, gain);
+        if dx == 0 && dy == 0 {
+            break;
+        }
+        input::send_relative(dx, dy).map_err(|error| error.to_string())?;
+        std::thread::sleep(HOMING_STEP_DELAY);
+        let Some(after) = input::cursor_position() else {
+            break;
+        };
+        let moved_projection =
+            (after.x - current.x) as f64 * dx as f64 + (after.y - current.y) as f64 * dy as f64;
+        let raw_sq = (dx as f64) * (dx as f64) + (dy as f64) * (dy as f64);
+        if after != current && moved_projection > 0.0 && raw_sq > 0.0 {
+            // If a relative event of length |raw| actually moved k*|raw|, choose gain ~ 0.65/k
+            // next time so the remaining error shrinks without wild overshoot.
+            let ratio = moved_projection / raw_sq;
+            gain = (0.65 / ratio).clamp(0.1, 0.8);
+            stalled = 0;
+        } else {
+            stalled = stalled.saturating_add(1);
+            if stalled >= 4 {
+                break;
+            }
+        }
+        current = after;
+    }
+    if current.distance(target) <= 8.0 {
+        Ok(())
+    } else {
+        Err(format!(
+            "не удалось переместить курсор к ({}, {}), сейчас ({}, {})",
+            target.x, target.y, current.x, current.y
+        ))
+    }
 }
 
 fn log_burst_route(plan: &BurstPlan, logger: &mut Logger) {
@@ -486,7 +554,7 @@ fn perform_idle_action(
                     path::generate_relocation(rng, origin, parking, screen, cfg.step_interval_ms)
                 {
                     logger.info(format!(
-                        "DRY-RUN: перемещение в окно: кадров {}, {:.2} с (абсолютный ввод).",
+                        "DRY-RUN: перемещение в окно: кадров {}, {:.2} с (относительный ввод с обратной связью).",
                         relocation.frames.len(),
                         relocation.total_ms as f64 / 1000.0
                     ));
@@ -540,7 +608,7 @@ fn perform_idle_action(
             path::generate_relocation(rng, origin, parking, screen, cfg.step_interval_ms)
                 .map_err(|error| error.to_string())?;
         logger.info(format!(
-            "Перемещение в активное окно: ({}, {}) → ({}, {}), кадров {}, {:.2} с (абсолютный ввод).",
+            "Перемещение в активное окно: ({}, {}) → ({}, {}), кадров {}, {:.2} с (относительный ввод с обратной связью).",
             origin.x,
             origin.y,
             parking.x,
@@ -548,7 +616,7 @@ fn perform_idle_action(
             relocation.frames.len(),
             relocation.total_ms as f64 / 1000.0
         ));
-        execute_relocation(&relocation, &screen, target, cfg, stop)?;
+        execute_relocation(&relocation, target, cfg, stop)?;
         let actual = input::cursor_position()
             .ok_or_else(|| "GetCursorPos не вернул позицию курсора".to_string())?;
         if !target.rect.contains(actual) {
@@ -577,7 +645,6 @@ fn perform_idle_action(
 
 fn execute_relocation(
     plan: &RelocationPlan,
-    screen: &Rect,
     target: &WindowInfo,
     cfg: &Config,
     stop: &dyn Fn() -> bool,
@@ -585,9 +652,17 @@ fn execute_relocation(
     let movement_started = Instant::now();
     for frame in &plan.frames {
         wait_until_frame(movement_started, frame.at_ms, target, cfg, stop)?;
-        input::send_absolute(frame.point, screen).map_err(|error| error.to_string())?;
+        let actual = input::cursor_position()
+            .ok_or_else(|| "GetCursorPos не вернул позицию курсора".to_string())?;
+        let dx = frame.point.x - actual.x;
+        let dy = frame.point.y - actual.y;
+        if dx != 0 || dy != 0 {
+            input::send_relative(dx, dy).map_err(|error| error.to_string())?;
+        }
     }
-    Ok(())
+    // Pointer acceleration makes a relative step differ from the exact pixel delta. Finish with
+    // closed-loop homing to the planned parking point.
+    move_relative_home(plan.to, stop, || window::still_active(target.hwnd, cfg))
 }
 
 fn execute_burst(
@@ -652,7 +727,7 @@ fn execute_burst(
 
 /// Relative movement is subject to Windows pointer acceleration. The outbound and return legs are
 /// symmetric, so normally the pointer already returns to its start. If acceleration/ballistics
-/// still leave a drift, correct it with one absolute pointer move (still not a click).
+/// still leave a drift, correct it with closed-loop relative steps (still not a click).
 fn snap_back_if_needed(
     start: Point,
     target: &WindowInfo,
@@ -663,7 +738,7 @@ fn snap_back_if_needed(
     let Some(actual) = input::cursor_position() else {
         return;
     };
-    if actual == start {
+    if actual.distance(start) <= 1.5 {
         return;
     }
     if stop() {
@@ -674,19 +749,14 @@ fn snap_back_if_needed(
         return;
     }
     let drift = actual.distance(start);
-    match input::virtual_screen_rect() {
-        Some(screen) => match input::send_absolute(start, &screen) {
-            Ok(()) => logger.debug(format!(
-                "Возврат скорректирован абсолютным позиционированием (дрейф {:.1} px).",
-                drift
-            )),
-            Err(error) => logger.warn(format!(
-                "Не удалось скорректировать возврат курсора: {error}"
-            )),
-        },
-        None => {
-            logger.warn("Не удалось получить виртуальный экран для коррекции возврата курсора.")
-        }
+    match move_relative_home(start, stop, || window::still_active(target.hwnd, cfg)) {
+        Ok(()) => logger.debug(format!(
+            "Возврат скорректирован относительными шагами с обратной связью (дрейф {:.1} px).",
+            drift
+        )),
+        Err(error) => logger.warn(format!(
+            "Не удалось скорректировать возврат курсора: {error}"
+        )),
     }
 }
 
@@ -748,5 +818,20 @@ mod tests {
         assert!(activity_signaled(5, 5, Some(10), Some(10), parked, moved));
         assert!(!activity_signaled(5, 5, None, Some(10), parked, same));
         assert!(!activity_signaled(5, 5, Some(10), None, parked, same));
+    }
+
+    #[test]
+    fn homing_step_points_to_target_and_is_bounded() {
+        assert_eq!(
+            homing_step(Point::new(100, 100), Point::new(110, 90), 0.5),
+            (5, -5)
+        );
+        assert_eq!(
+            homing_step(Point::new(0, 0), Point::new(5000, -4000), 0.5),
+            (300, -300)
+        );
+        assert_eq!(homing_step(Point::new(0, 0), Point::new(1, 1), 0.5), (1, 1));
+        let (dx, dy) = homing_step(Point::new(10, 10), Point::new(5, 15), 0.25);
+        assert!(dx < 0 && dy > 0);
     }
 }
