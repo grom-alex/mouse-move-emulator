@@ -1,0 +1,17 @@
+{
+  "process_names": ["vdi-viewer", "termidesk-viewer"],
+  "window_title_contains": [],
+  "require_fullscreen": true,
+  "idle_threshold_seconds": 150,
+  "movement_mode": "relative",
+  "min_distance_pixels": 60,
+  "max_distance_pixels": 200,
+  "move_duration_min_ms": 550,
+  "move_duration_max_ms": 950,
+  "step_interval_ms": 15,
+  "margin_pixels": 48,
+  "return_to_origin": true,
+  "turnaround_pause_ms": 120,
+  "log_level": "info",
+  "log_file": null
+}
