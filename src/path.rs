@@ -339,7 +339,14 @@ pub fn generate_relocation(
     step_ms: u64,
 ) -> Result<RelocationPlan, PathError> {
     let bounds = virtual_screen.inset(1);
-    if bounds.is_empty() || !bounds.contains(from) || !bounds.contains(to) {
+    // The pointer may legitimately sit on the outermost virtual-desktop pixel (for example x=0
+    // of the left monitor). `bounds` is inset only for curve control/sample clamping; the start
+    // point must be validated against the full virtual desktop, not against the inset rectangle.
+    if virtual_screen.is_empty()
+        || bounds.is_empty()
+        || !virtual_screen.contains(from)
+        || !bounds.contains(to)
+    {
         return Err(PathError::RelocationUnavailable { from, to });
     }
     let distance = from.distance(to);
@@ -877,5 +884,24 @@ mod tests {
             generate_relocation(&mut rng, point, point, screen, 15),
             Err(PathError::RelocationUnavailable { .. })
         ));
+    }
+
+    #[test]
+    fn relocation_from_virtual_desktop_boundary_is_allowed() {
+        let screen = Rect::new(0, 0, 7680, 2160);
+        let to = Point::new(4516, 1255);
+        for from in [
+            Point::new(0, 1343),
+            Point::new(0, 0),
+            Point::new(7679, 0),
+            Point::new(0, 2159),
+            Point::new(7679, 2159),
+        ] {
+            let mut rng = Rng::new(7);
+            let plan = generate_relocation(&mut rng, from, to, screen, 15)
+                .unwrap_or_else(|error| panic!("from {from:?}: {error}"));
+            assert_eq!(plan.last_point(), Some(to));
+            assert!(plan.frames.iter().all(|frame| screen.contains(frame.point)));
+        }
     }
 }
