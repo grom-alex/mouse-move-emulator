@@ -21,6 +21,7 @@ pub enum Action {
     Once,
     Run,
     InstallAutostart,
+    InstallAutostartAdmin,
     UninstallAutostart,
     AutostartStatus,
     Stop,
@@ -57,6 +58,7 @@ fn action_flag(action: Action) -> &'static str {
         Action::Once => "--once",
         Action::Run => "--run",
         Action::InstallAutostart => "--install-autostart",
+        Action::InstallAutostartAdmin => "--install-autostart-admin",
         Action::UninstallAutostart => "--uninstall-autostart",
         Action::AutostartStatus => "--autostart-status",
         Action::Stop => "--stop",
@@ -141,6 +143,7 @@ pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<CliOptions
             "--once" => Some(Action::Once),
             "--run" => Some(Action::Run),
             "--install-autostart" => Some(Action::InstallAutostart),
+            "--install-autostart-admin" => Some(Action::InstallAutostartAdmin),
             "--uninstall-autostart" => Some(Action::UninstallAutostart),
             "--autostart-status" => Some(Action::AutostartStatus),
             "--stop" => Some(Action::Stop),
@@ -245,7 +248,7 @@ tme.exe (без консольного окна).
   tme-cli.exe --check [--wait SEC | --no-wait] [--config FILE]
   tme-cli.exe --once [--dry-run] [--config FILE] [--log-level LEVEL]
   tme-cli.exe --run [--dry-run] [--duration SEC] [--config FILE] [--log-level LEVEL]
-  tme-cli.exe --install-autostart | --uninstall-autostart | --autostart-status
+  tme-cli.exe --install-autostart | --install-autostart-admin | --uninstall-autostart | --autostart-status
   tme-cli.exe --stop
   tme-cli.exe --help | --version
 
@@ -255,8 +258,10 @@ tme.exe (без консольного окна).
   --once                одну серию сразу, без ожидания порога простоя; ждёт нужное окно
   --run                 цикл по порогу простоя в этом консольном процессе (Ctrl+C — стоп)
   --install-autostart   прописать tme.exe в HKCU\...\Run
-  --uninstall-autostart удалить запись автозапуска текущего пользователя
-  --autostart-status    показать запись автозапуска
+  --install-autostart-admin установить автозапуск с правами администратора (задача планировщика;
+                        CLI сам запросит UAC и уберёт обычную запись HKCU Run)
+  --uninstall-autostart удалить обычный и административный автозапуск
+  --autostart-status    показать обычный и административный автозапуск
   --stop                остановить фоновый экземпляр tme.exe
 
 Параметры:
@@ -478,6 +483,18 @@ fn print_check_not_found() {
     println!("     Запустите Termidesk Viewer либо уточните process_names/window_title_contains (см. --list-windows).");
 }
 
+/// Explain a UIPI mismatch as soon as a matching window is known, even if the terminal currently
+/// has the foreground. Without this a normal-user `--check` looked identical to an elevated one
+/// while the terminal owned the foreground and the target was not yet active.
+fn print_integrity_note(info: &window::WindowInfo) -> bool {
+    if let Some(reason) = crate::integrity::blocking_reason(info.pid) {
+        println!("     Внимание (права Windows): {reason}");
+        true
+    } else {
+        false
+    }
+}
+
 /// Detailed explanation for a non-active state (snapshot or wait timeout).
 fn print_check_inactive(state: &TargetState) {
     match state {
@@ -493,6 +510,7 @@ fn print_check_inactive(state: &TargetState) {
                 info.rect.left,
                 info.rect.top
             );
+            print_integrity_note(info);
         }
         TargetState::Inactive(info) => {
             println!(
@@ -500,6 +518,7 @@ fn print_check_inactive(state: &TargetState) {
                 info.summary()
             );
             println!("     На переднем плане: {}", window::describe_foreground());
+            print_integrity_note(info);
         }
         TargetState::NotFound => print_check_not_found(),
         TargetState::Active(_) => {}
@@ -559,6 +578,7 @@ fn cmd_check(options: &CliOptions) -> i32 {
                 "     Нажмите F11 в Termidesk Viewer или выберите полный экран — жду до {} с.",
                 wait_budget.as_secs()
             );
+            print_integrity_note(info);
         }
         TargetState::Inactive(info) => {
             println!(
@@ -570,6 +590,7 @@ fn cmd_check(options: &CliOptions) -> i32 {
                 "     Переключитесь в Termidesk Viewer — проверка продолжится автоматически (жду до {} с).",
                 wait_budget.as_secs()
             );
+            print_integrity_note(info);
         }
         _ => {}
     }
@@ -652,6 +673,11 @@ fn cmd_run(options: &CliOptions) -> i32 {
 }
 
 fn cmd_install_autostart() -> i32 {
+    if autostart::admin_task_exists().unwrap_or(false) {
+        eprintln!("Автозапуск с правами администратора уже установлен.");
+        eprintln!("Обычный автозапуск не добавляю, чтобы не запускались два экземпляра.");
+        return 1;
+    }
     let exe = match autostart::background_exe_path() {
         Ok(path) => path,
         Err(error) => {
@@ -674,40 +700,148 @@ fn cmd_install_autostart() -> i32 {
         "Фоновый процесс стартует при следующем входе в Windows. Запустить сейчас: \"{}\"",
         exe.display()
     );
+    println!("Если Termidesk Viewer запущен от администратора, нужен другой режим: tme-cli.exe --install-autostart-admin");
+    0
+}
+
+/// Install `tme.exe` as a Task Scheduler logon task with the highest privileges. When the CLI is
+/// not elevated yet, it relaunches itself through the UAC prompt and waits for the result.
+fn cmd_install_autostart_admin() -> i32 {
+    if !crate::integrity::current_process_is_elevated() {
+        println!("Для установки автозапуска с правами администратора Windows покажет запрос UAC.");
+        println!(
+            "Подтвердите запрос «Контроль учётных записей» — установка продолжится автоматически."
+        );
+        return match crate::elevate::relaunch_current_exe_elevated("--install-autostart-admin") {
+            Ok(0) => {
+                println!("Готово: административный автозапуск установлен.");
+                0
+            }
+            Ok(code) => {
+                eprintln!("Повышенный процесс установки завершился с кодом {code}; автозапуск не изменён.");
+                1
+            }
+            Err(error) => {
+                eprintln!("Не удалось установить административный автозапуск: {error}");
+                1
+            }
+        };
+    }
+
+    let exe = match autostart::background_exe_path() {
+        Ok(path) => path,
+        Err(error) => {
+            eprintln!("{error}");
+            return 1;
+        }
+    };
+    if let Err(error) = autostart::install_admin(&exe) {
+        eprintln!("Не удалось установить административный автозапуск: {error}");
+        return 1;
+    }
+    println!("Административный автозапуск установлен:");
+    println!(
+        "  Задача планировщика «{}»: при входе в Windows, наивысшие права.",
+        autostart::TASK_NAME
+    );
+    println!("  Команда: {}", autostart::build_run_value(&exe));
+    match autostart::uninstall() {
+        Ok(true) => println!("Старая запись HKCU Run удалена — остался только административный автозапуск."),
+        Ok(false) => {}
+        Err(error) => eprintln!(
+            "Предупреждение: старую запись HKCU Run удалить не удалось: {error}\nУдалите её: tme-cli.exe --uninstall-autostart"
+        ),
+    }
+    println!("Проверить: tme-cli.exe --autostart-status. Запустить сейчас: \"{}\" от имени администратора.", exe.display());
     0
 }
 
 fn cmd_uninstall_autostart() -> i32 {
+    let has_admin = autostart::admin_task_exists().unwrap_or(false);
+    if has_admin && !crate::integrity::current_process_is_elevated() {
+        println!("Для удаления задачи с правами администратора Windows покажет запрос UAC.");
+        return match crate::elevate::relaunch_current_exe_elevated("--uninstall-autostart") {
+            Ok(0) => {
+                println!("Автозапуск удалён.");
+                0
+            }
+            Ok(code) => {
+                eprintln!("Повышенный процесс удаления завершился с кодом {code}.");
+                1
+            }
+            Err(error) => {
+                eprintln!("Не удалось удалить административный автозапуск: {error}");
+                1
+            }
+        };
+    }
+
+    let mut removed_any = false;
+    let mut failed = false;
     match autostart::uninstall() {
         Ok(true) => {
-            println!("Автозапуск удалён.");
-            0
+            println!("Обычный автозапуск (HKCU Run) удалён.");
+            removed_any = true;
         }
-        Ok(false) => {
-            println!("Запись автозапуска не найдена — удалять нечего.");
-            0
-        }
+        Ok(false) => {}
         Err(error) => {
-            eprintln!("Не удалось удалить автозапуск: {error}");
-            1
+            eprintln!("Не удалось удалить обычный автозапуск: {error}");
+            failed = true;
         }
+    }
+    match autostart::uninstall_admin() {
+        Ok(true) => {
+            println!("Административный автозапуск (задача планировщика) удалён.");
+            removed_any = true;
+        }
+        Ok(false) => {}
+        Err(error) => {
+            eprintln!("Не удалось удалить административный автозапуск: {error}");
+            failed = true;
+        }
+    }
+    if failed {
+        1
+    } else {
+        if !removed_any {
+            println!("Автозапуск не настроен — удалять нечего.");
+        }
+        0
     }
 }
 
 fn cmd_autostart_status() -> i32 {
-    match autostart::status() {
-        Ok(Some(value)) => {
-            println!("Автозапуск настроен: {value}");
-            0
-        }
-        Ok(None) => {
-            println!("Автозапуск не настроен.");
-            0
-        }
+    let mut failed = false;
+    let run_value = autostart::status();
+    match &run_value {
+        Ok(Some(value)) => println!("Обычный автозапуск (HKCU Run): {value}"),
+        Ok(None) => println!("Обычный автозапуск (HKCU Run): не настроен."),
         Err(error) => {
-            eprintln!("Не удалось проверить автозапуск: {error}");
-            1
+            eprintln!("Не удалось проверить обычный автозапуск: {error}");
+            failed = true;
         }
+    }
+    let admin_exists = autostart::admin_task_exists();
+    match &admin_exists {
+        Ok(true) => println!(
+            "Административный автозапуск: установлен (задача планировщика «{}», наивысшие права).",
+            autostart::TASK_NAME
+        ),
+        Ok(false) => println!("Административный автозапуск: не настроен."),
+        Err(error) => {
+            eprintln!("Не удалось проверить административный автозапуск: {error}");
+            failed = true;
+        }
+    }
+    if matches!(run_value, Ok(Some(_))) && matches!(admin_exists, Ok(true)) {
+        println!(
+            "Внимание: включены оба автозапуска. Удалите лишний: tme-cli.exe --uninstall-autostart"
+        );
+    }
+    if failed {
+        1
+    } else {
+        0
     }
 }
 
@@ -755,6 +889,7 @@ pub fn main() -> i32 {
         Action::Check => cmd_check(&options),
         Action::Once | Action::Run => cmd_run(&options),
         Action::InstallAutostart => cmd_install_autostart(),
+        Action::InstallAutostartAdmin => cmd_install_autostart_admin(),
         Action::UninstallAutostart => cmd_uninstall_autostart(),
         Action::AutostartStatus => cmd_autostart_status(),
         Action::Stop => cmd_stop(),
@@ -805,6 +940,13 @@ mod tests {
     #[test]
     fn conflicting_actions_are_rejected() {
         assert!(parse_args(os(&["--once", "--check"])).is_err());
+    }
+
+    #[test]
+    fn admin_autostart_action_parses() {
+        let parsed = parse_args(os(&["--install-autostart-admin"])).unwrap();
+        assert_eq!(parsed.action, Action::InstallAutostartAdmin);
+        assert_eq!(action_flag(parsed.action), "--install-autostart-admin");
     }
 
     #[test]

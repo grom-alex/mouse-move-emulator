@@ -5,6 +5,7 @@ pub mod activity;
 pub mod autostart;
 pub mod cli;
 pub mod config;
+pub mod elevate;
 pub mod engine;
 pub mod geometry;
 pub mod idle;

@@ -337,6 +337,20 @@ pub fn describe_foreground() -> String {
     }
 }
 
+/// PID of the actual global foreground window, if there is one.
+pub fn foreground_pid() -> Option<u32> {
+    // SAFETY: both calls are read-only user32 queries; pid is a valid out pointer.
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        if hwnd.is_null() {
+            return None;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        (pid != 0).then_some(pid)
+    }
+}
+
 fn window_rect(hwnd: HWND) -> Option<Rect> {
     let mut rect = RECT::default();
     // SAFETY: `rect` is a valid output buffer and hwnd is a live top-level window handle.
