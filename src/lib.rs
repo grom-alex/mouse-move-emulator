@@ -9,6 +9,7 @@ pub mod engine;
 pub mod geometry;
 pub mod idle;
 pub mod input;
+pub mod integrity;
 pub mod logging;
 pub mod path;
 pub mod runtime;

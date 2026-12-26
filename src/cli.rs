@@ -434,7 +434,9 @@ fn print_check_header(cfg: &Config) {
     );
 }
 
-fn print_check_active(cfg: &Config, info: &window::WindowInfo) {
+/// Print the active-target report. Returns false when Windows UIPI prevents synthetic input from
+/// reaching this target (a higher-integrity Termidesk Viewer).
+fn print_check_active(cfg: &Config, info: &window::WindowInfo) -> bool {
     println!("[OK] Цель активна: {}", info.summary());
     println!(
         "     Окно: {}x{} @ {},{}; полноэкранное: {}; полнота экрана требуется: {}; PID {}; hwnd 0x{:X}.",
@@ -463,6 +465,11 @@ fn print_check_active(cfg: &Config, info: &window::WindowInfo) {
         }
         None => println!("     Не удалось получить локальный простой (GetLastInputInfo)."),
     }
+    if let Some(reason) = crate::integrity::blocking_reason(info.pid) {
+        println!("     [НЕТ] {reason}");
+        return false;
+    }
+    true
 }
 
 fn print_check_not_found() {
@@ -524,8 +531,8 @@ fn cmd_check(options: &CliOptions) -> i32 {
     let mut state = window::find_target(cfg);
     match &state {
         TargetState::Active(info) => {
-            print_check_active(cfg, info);
-            return 0;
+            let input_ok = print_check_active(cfg, info);
+            return if input_ok { 0 } else { 1 };
         }
         TargetState::NotFound => {
             print_check_not_found();
@@ -579,12 +586,12 @@ fn cmd_check(options: &CliOptions) -> i32 {
         match &state {
             TargetState::Active(info) => {
                 println!();
-                print_check_active(cfg, info);
+                let input_ok = print_check_active(cfg, info);
                 println!(
                     "     Дождались переключения за {:.1} с.",
                     started.elapsed().as_secs_f64()
                 );
-                return 0;
+                return if input_ok { 0 } else { 1 };
             }
             TargetState::NotFound => {
                 println!();

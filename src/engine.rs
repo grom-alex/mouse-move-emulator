@@ -222,6 +222,9 @@ pub fn run(
                         ));
                     }
                     active_hwnd_logged = Some(target.hwnd);
+                    if let Some(reason) = crate::integrity::blocking_reason(target.pid) {
+                        logger.warn(format!("Проверка прав: {reason}"));
+                    }
                 }
 
                 let idle_query = idle::local_idle_ms();
@@ -538,6 +541,10 @@ fn perform_idle_action(
             origin,
             final_point: origin,
         });
+    }
+
+    if let Some(reason) = crate::integrity::blocking_reason(target.pid) {
+        return Err(reason);
     }
 
     window::still_active(target.hwnd, cfg)
